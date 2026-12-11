@@ -1,0 +1,57 @@
+name: iOS build
+
+# 触发：手动点一下，或每次 push
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    # GitHub 提供的云端 macOS 机器，自带 Xcode，不用你有 Mac
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 显示 Xcode 版本
+        run: xcodebuild -version
+
+      - name: 编译（Release / arm64 / 不签名）
+        run: |
+          xcodebuild -project molo_ios/MoloCar.xcodeproj \
+                     -scheme MoloCar \
+                     -configuration Release \
+                     -sdk iphoneos \
+                     -destination 'generic/platform=iOS' \
+                     -derivedDataPath build \
+                     CODE_SIGNING_ALLOWED=NO \
+                     CODE_SIGNING_REQUIRED=NO \
+                     CODE_SIGN_IDENTITY="" \
+                     build
+
+      - name: 打包成 ipa
+        run: |
+          set -e
+          APP="build/Build/Products/Release-iphoneos/MoloCar.app"
+          ls -d "$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry MoloCar-unsigned.ipa Payload
+          ls -lh MoloCar-unsigned.ipa
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoloCar-unsigned-ipa
+          path: MoloCar-unsigned.ipa
+          retention-days: 30
+
+      - name: 编译日志（失败时也保留）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/Logs/Build/
+          if-no-files-found: ignore
+          retention-days: 7
