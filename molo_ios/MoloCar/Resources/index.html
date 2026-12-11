@@ -328,6 +328,7 @@ const ERR = {
   NET_REFUSED:   {m:"服务器拒绝连接", f:"目标端口未监听或服务未启动，先确认后端进程在跑。"},
   NET_TLS:       {m:"HTTPS 证书校验失败", f:"证书域名不匹配或自签名证书，换正式证书或把该域名加入信任。"},
   NET_OFFLINE:   {m:"当前设备无网络", f:"打开 Wi-Fi / 蜂窝网络后重试。"},
+  NO_SERVER:     {m:"还没填后端地址", f:"现在是真实后端模式，但地址还是示例占位符。要么填上你自己的服务地址，要么点下面的按钮回到模拟服务器。"},
   CFG_MISSING:   {m:"服务端配置缺失", f:"后端返回的握手参数为空，检查 x-enc-session 下发逻辑。"},
   HANDSHAKE_FAIL:{m:"加密握手失败", f:"服务端没有返回会话 ID：可能是地址写错、后端没启动、或返回格式不对。可以先点下面的按钮用模拟服务器把界面跑起来。"},
   CLOCK_SKEW:    {m:"设备时间偏差过大", f:"x-enc-ts 超出服务端允许窗口，请开启系统「自动设置时间」后重试。"},
@@ -378,6 +379,11 @@ const S = {
   chain: { cfg: "idle", hs: "idle", login: "idle" },
   busy: false
 };
+
+// 兜底：地址还是示例占位符时强制回到模拟模式，否则每个请求都要等超时
+const isPlaceholder = u => !u || /api\.molo\.local/.test(u);
+if (isPlaceholder(S.server)) S.demo = true;
+S.server = S.server || "https://api.molo.local";
 
 /* ---------- 小工具 ---------- */
 const $ = s => document.querySelector(s);
@@ -570,6 +576,10 @@ function viewLogin(){
       <div class="switch ${S.demo ? "on" : ""}" data-act="toggle-demo"></div>
     </div>
   </div>
+
+  ${S.demo ? "" : `<div class="hint-box" style="border-color:rgba(255,184,77,.38);background:rgba(255,184,77,.08);color:#ffd8a8;margin:0 0 12px">
+    <b>真实后端模式</b>：需要你自己部署服务并在这里填上可达地址。没有后端时登录、发验证码都会超时——这不是网络问题。
+  </div>`}
 
   <div class="card fade">
     <div class="tabs">
@@ -865,7 +875,8 @@ document.addEventListener("click", async ev => {
     const inp = $("#server");
     if(inp) S.server = inp.value.trim() || S.server;
     saveLS();
-    if(S.demo){ S.chain.cfg = "done"; S.chain.hs = "idle"; await doHandshake(); toast("模拟服务器握手成功", "ok"); }
+    if(!S.demo && isPlaceholder(S.server)){ S.chain.hs = "fail"; setErr("NO_SERVER"); toast("还没填后端地址", "err"); return; }
+    if(S.demo){ S.chain.cfg = "done"; S.chain.hs = "idle"; await doHandshake(); toast("已连接模拟服务器 · " + (S.session ? S.session.rtt + "ms" : ""), "ok"); }
     else {
       S.chain.cfg = "done";
       const r = await doHandshake();
@@ -888,6 +899,10 @@ document.addEventListener("click", async ev => {
     const payload = S.tab === "sms"
       ? { mode: "sms", phone, sms }
       : { mode: "password", phone, password: pwd, captcha: cap };
+    if(!S.demo && isPlaceholder(S.server)){
+      S.busy = false; S.chain.login = "fail"; setErr("NO_SERVER"); toast("还没填后端地址", "err");
+      return;
+    }
     const r = await doLogin(payload);
     S.busy = false;
     if(!r.ok) setErr(r.code); else { S.errShow = false; render(); }
@@ -906,7 +921,12 @@ document.addEventListener("click", async ev => {
 
   if(act === "send-sms"){
     if(S.demo){ toast("验证码已发送（模拟）", "ok"); logReq("/v1/auth/sms/send", 320, 200, "demo"); }
-    else { const r = await apiFetch("/v1/auth/sms/send", {phone:($("#phone")||{}).value}); toast(r.ok ? "验证码已发送" : "发送失败：" + ((ERR[r.errCode]||{}).m||""), r.ok ? "ok" : "err"); }
+    else {
+      if(isPlaceholder(S.server)){ setErr("NO_SERVER"); toast("还没填后端地址", "err"); return; }
+      const r = await apiFetch("/v1/auth/sms/send", {phone:($("#phone")||{}).value}, 8000);
+      if(r.ok){ setErr(null); toast("验证码已发送", "ok"); }
+      else { const c = r.errCode || "SERVER_ERROR"; setErr(c); toast("发送失败：" + ((ERR[c]||{}).m||"未知错误"), "err"); }
+    }
     return;
   }
 
