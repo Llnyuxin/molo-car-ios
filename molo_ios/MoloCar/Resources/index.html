@@ -116,6 +116,11 @@
   }
   .btn.sm{height:40px;font-size:13.5px;border-radius:12px;width:auto;padding:0 16px}
 
+  /* 模式选择 */
+  .seg{display:flex;gap:4px;padding:4px;background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:14px;margin:0 0 12px}
+  .seg button{flex:1;height:36px;border:0;border-radius:11px;background:transparent;color:var(--dim);font-family:inherit;font-size:13px;cursor:pointer}
+  .seg button.on{background:linear-gradient(135deg,rgba(47,227,196,.18),rgba(55,168,255,.14));color:var(--txt);font-weight:500;box-shadow:0 0 0 1px rgba(47,227,196,.35) inset}
+
   /* ===== 登录页 ===== */
   .brand{display:flex;flex-direction:column;align-items:center;gap:8px;padding:26px 0 20px}
   .brand .logo{
@@ -328,6 +333,10 @@ const ERR = {
   NET_REFUSED:   {m:"服务器拒绝连接", f:"目标端口未监听或服务未启动，先确认后端进程在跑。"},
   NET_TLS:       {m:"HTTPS 证书校验失败", f:"证书域名不匹配或自签名证书，换正式证书或把该域名加入信任。"},
   NET_OFFLINE:   {m:"当前设备无网络", f:"打开 Wi-Fi / 蜂窝网络后重试。"},
+  LOCAL_EMPTY:   {m:"还有没填的", f:"手机号和两次密码都要填。"},
+  LOCAL_SHORT:   {m:"密码太短", f:"本机密码至少 6 位。"},
+  LOCAL_MISMATCH:{m:"两次密码不一致", f:"重新确认一下两次输入。"},
+  LOCAL_WRONG:   {m:"密码不对", f:"这是本机密码，忘记的话点下面的「重置本机账号」，会清掉账号重新设置。"},
   NO_SERVER:     {m:"还没填后端地址", f:"现在是真实后端模式，但地址还是示例占位符。要么填上你自己的服务地址，要么点下面的按钮回到模拟服务器。"},
   CFG_MISSING:   {m:"服务端配置缺失", f:"后端返回的握手参数为空，检查 x-enc-session 下发逻辑。"},
   HANDSHAKE_FAIL:{m:"加密握手失败", f:"服务端没有返回会话 ID：可能是地址写错、后端没启动、或返回格式不对。可以先点下面的按钮用模拟服务器把界面跑起来。"},
@@ -375,14 +384,18 @@ const S = {
     windows: "全部关闭", sunroof: "已关闭", serviceIn: 3200,
     seatHeat: 0
   },
+  mode: LS.get("molo.mode") || "local",   // local | demo | server
   logs: JSON.parse(LS.get("molo.logs") || "[]"),
   chain: { cfg: "idle", hs: "idle", login: "idle" },
   busy: false
 };
 
+// 模式与 demo 标志保持一致：只有 server 模式才真的发网络请求
+S.demo = (S.mode || "local") !== "server";
+
 // 兜底：地址还是示例占位符时强制回到模拟模式，否则每个请求都要等超时
 const isPlaceholder = u => !u || /api\.molo\.local/.test(u);
-if (isPlaceholder(S.server)) S.demo = true;
+if (isPlaceholder(S.server) && S.mode === "server") S.mode = "demo";
 S.server = S.server || "https://api.molo.local";
 
 /* ---------- 小工具 ---------- */
@@ -397,6 +410,7 @@ function saveLS(){
   LS.set("molo.server", S.server);
   LS.set("molo.demo", S.demo ? "1" : "0");
   LS.set("molo.auth", JSON.stringify(S.auth));
+  LS.set("molo.mode", S.mode || "local");
 }
 
 function logReq(api, ms, status, note){
@@ -411,6 +425,36 @@ function toast(msg, kind){
   el.className = "on " + (kind || "");
   clearTimeout(el._t);
   el._t = setTimeout(() => { el.className = kind || ""; }, 2200);
+}
+
+
+/* ---------- 本机账号：离线、密码做加盐迭代散列 ---------- */
+function localAccount(){
+  try { return JSON.parse(LS.get("molo.local") || "null"); } catch(e){ return null; }
+}
+function fnv1a(str){
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++){
+    h ^= str.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return ("00000000" + h.toString(16)).slice(-8);
+}
+async function localHash(pwd, salt){
+  const rounds = 3000;
+  // 优先用系统 SHA-256；file:// 下如果拿不到 crypto.subtle 就走纯 JS 兜底
+  if (window.crypto && window.crypto.subtle && window.TextEncoder){
+    try{
+      let buf = new TextEncoder().encode(salt + ":" + pwd);
+      for (let i = 0; i < rounds; i++){
+        buf = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+      }
+      return Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
+    }catch(e){ /* 落到兜底 */ }
+  }
+  let h = salt + ":" + pwd;
+  for (let i = 0; i < rounds; i++) h = fnv1a(h + "#" + i) + fnv1a(h + "@" + i);
+  return h;
 }
 
 /* ---------- 请求层：握手 + 带签名头调用（真实模式可直接打自建后端） ---------- */
@@ -520,7 +564,13 @@ async function doLogin(payload){
     return { ok: true };
   }
   S.chain.login = "fail";
-  const code = (r.data && r.data.code_str) || r.errCode || (r.status === 401 ? "BAD_PASSWORD" : "SERVER_ERROR");
+  // 后端返回的数值码优先映射到本地字典，保证文案统一
+  const num = r.data && r.data.code;
+  let code = r.errCode || (r.status === 401 ? "BAD_PASSWORD" : "SERVER_ERROR");
+  if(num === 40101) code = "BAD_PASSWORD";
+  else if(num === 42901 || num === 429) code = "RATE_LIMIT";
+  else if(num && num !== 0) code = "SERVER_ERROR";
+  if(r.data && r.data.msg) S.serverMsg = r.data.msg;
   render();
   return { ok: false, code };
 }
@@ -542,15 +592,107 @@ async function sendCmd(name, apply){
 function viewLogin(){
   const c = S.chain;
   const F = S.form || {};
-  const cls = k => c[k] === "done" ? "step done" : c[k] === "active" ? "step active" : c[k] === "fail" ? "step fail" : "step";
-  const txt = k => c[k] === "done" ? "已就绪" : c[k] === "active" ? "进行中…" : c[k] === "fail" ? "失败" : "待执行";
-  return `
+  const mode = S.mode || "local";
+  const L = localAccount();
+
+  const seg = `
+  <div class="seg fade">
+    <button class="${mode === "local" ? "on" : ""}" data-act="mode" data-mode="local">本机</button>
+    <button class="${mode === "demo" ? "on" : ""}" data-act="mode" data-mode="demo">模拟</button>
+    <button class="${mode === "server" ? "on" : ""}" data-act="mode" data-mode="server">服务器</button>
+  </div>`;
+
+  const head = `
   <div class="brand fade">
     <div class="logo">M</div>
     <div class="name">MOLO 车控</div>
     <div class="ver">重建版 2.0.0 · build 1</div>
-  </div>
+  </div>`;
 
+  /* ---------- 本机模式：离线账号，密码真实校验 ---------- */
+  if(mode === "local"){
+    if(!L){
+      return `${head}${seg}
+      <div class="card glow fade">
+        <div class="row" style="margin-bottom:4px">
+          <span style="font-size:15.5px;font-weight:600">创建本机账号</span>
+          <span class="pill s2">离线</span>
+        </div>
+        <div class="muted" style="margin:6px 0 16px">只存在这台手机里，不联网、不需要服务器。以后每次打开都要输这个密码。</div>
+
+        <div class="field">
+          <label class="fl">手机号（只作账号名）</label>
+          <input id="phone" inputmode="numeric" maxlength="11" placeholder="11 位手机号" value="${esc(F.phone)}" />
+        </div>
+        <div class="field">
+          <label class="fl">设置密码（至少 6 位）</label>
+          <input id="password" type="password" placeholder="登录密码" value="${esc(F.password)}" />
+        </div>
+        <div class="field">
+          <label class="fl">再输一次</label>
+          <input id="password2" type="password" placeholder="确认密码" value="${esc(F.password2)}" />
+        </div>
+
+        <div class="err-box ${S.errShow ? "show" : ""}" id="errbox">
+          <span class="ecode" id="errcode">${esc(S.errCode || "")}</span>
+          <div class="emsg" id="errmsg"></div>
+          <div class="efix" id="errfix"></div>
+        </div>
+
+        <button class="btn" id="loginBtn" style="margin-top:16px" data-act="create-local" ${S.busy ? "disabled" : ""}>
+          ${S.busy ? '<span class="loading"></span>' : "创建并进入"}
+        </button>
+      </div>`;
+    }
+    return `${head}${seg}
+    <div class="card glow fade">
+      <div class="row" style="margin-bottom:16px">
+        <div style="display:flex;align-items:center;gap:12px">
+          <div style="width:46px;height:46px;border-radius:15px;background:linear-gradient(135deg,rgba(47,227,196,.25),rgba(55,168,255,.15));display:flex;align-items:center;justify-content:center;font-weight:600">车</div>
+          <div style="display:flex;flex-direction:column;gap:2px">
+            <span style="font-weight:500">${esc(L.name || "本机账号")}</span>
+            <span class="muted">${esc(L.phone)}</span>
+          </div>
+        </div>
+        <span class="pill s2">离线</span>
+      </div>
+
+      <div class="field">
+        <label class="fl">密码</label>
+        <input id="password" type="password" placeholder="输入本机密码" value="${esc(F.password)}" />
+      </div>
+
+      <div class="err-box ${S.errShow ? "show" : ""}" id="errbox">
+        <span class="ecode" id="errcode">${esc(S.errCode || "")}</span>
+        <div class="emsg" id="errmsg"></div>
+        <div class="efix" id="errfix"></div>
+      </div>
+
+      <button class="btn" id="loginBtn" style="margin-top:16px" data-act="local-login" ${S.busy ? "disabled" : ""}>
+        ${S.busy ? '<span class="loading"></span>' : "进入"}
+      </button>
+      <button class="btn ghost" style="margin-top:9px" data-act="reset-local">忘记密码 / 重置本机账号</button>
+    </div>`;
+  }
+
+  /* ---------- 模拟模式：一键进入 ---------- */
+  if(mode === "demo"){
+    return `${head}${seg}
+    <div class="card glow fade">
+      <div class="row" style="margin-bottom:6px">
+        <span style="font-size:15.5px;font-weight:600">演示模式</span>
+        <span class="pill s2">秒进</span>
+      </div>
+      <div class="muted" style="margin:6px 0 16px">不校验密码，直接进界面看效果。车况是模拟数据。</div>
+      <button class="btn" data-act="demo-in">一键进入</button>
+    </div>`;
+  }
+
+  /* ---------- 服务器模式：连你自建的后端 ---------- */
+  const cls = k => c[k] === "done" ? "step done" : c[k] === "active" ? "step active" : c[k] === "fail" ? "step fail" : "step";
+  const txt = k => c[k] === "done" ? "已就绪" : c[k] === "active" ? "进行中…" : c[k] === "fail" ? "失败" : "待执行";
+
+  return `${head}${seg}
   <div class="card glow fade">
     <div class="row" style="margin-bottom:12px">
       <span class="label">服务器</span>
@@ -568,18 +710,11 @@ function viewLogin(){
       <span class="muted" style="flex:1">${esc(txt("hs"))}${S.session ? "" : " · 握手成功后才能登录"}</span>
       <button class="btn sm ghost" data-act="test">检测连接</button>
     </div>
-    <div class="switch-row" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
-      <div style="display:flex;flex-direction:column;gap:2px;flex:1">
-        <span style="font-size:13.5px">模拟服务器</span>
-        <span class="muted" style="font-size:11.5px">不连后端，本地跑通全流程</span>
-      </div>
-      <div class="switch ${S.demo ? "on" : ""}" data-act="toggle-demo"></div>
-    </div>
   </div>
 
-  ${S.demo ? "" : `<div class="hint-box" style="border-color:rgba(255,184,77,.38);background:rgba(255,184,77,.08);color:#ffd8a8;margin:0 0 12px">
-    <b>真实后端模式</b>：需要你自己部署服务并在这里填上可达地址。没有后端时登录、发验证码都会超时——这不是网络问题。
-  </div>`}
+  <div class="hint-box" style="margin:0 0 12px">
+    <b>需要自己的后端</b>：工程里带了 <b>server/server.js</b>，<code>node server.js</code> 启动后把上一步的地址填成它，就能真登录（内置账号 13800138000 / 123456）。
+  </div>
 
   <div class="card fade">
     <div class="tabs">
@@ -603,32 +738,19 @@ function viewLogin(){
     <div class="field">
       <label class="fl">密码</label>
       <input id="password" type="password" placeholder="登录密码" value="${esc(F.password)}" />
-    </div>
-    <div class="field">
-      <label class="fl">图形验证码</label>
-      <div class="field-row">
-        <input id="captcha" maxlength="4" placeholder="4 位字符" value="${esc(F.captcha)}" />
-        <div class="cap" data-act="refresh-cap">${S.capCode || "7K3M"}</div>
-      </div>
     </div>`}
 
     <div class="err-box ${S.errShow ? "show" : ""}" id="errbox">
       <span class="ecode" id="errcode">${esc(S.errCode || "")}</span>
       <div class="emsg" id="errmsg"></div>
       <div class="efix" id="errfix"></div>
-      <button class="btn sm ghost" style="margin-top:10px;width:100%" data-act="use-demo">改用模拟服务器</button>
+      <button class="btn sm ghost" style="margin-top:10px;width:100%" data-act="use-demo">改用本机模式</button>
     </div>
 
     <button class="btn" id="loginBtn" style="margin-top:16px" data-act="login" ${S.busy ? "disabled" : ""}>
       ${S.busy ? '<span class="loading"></span>' : "登录"}
     </button>
-
-    <div class="hint-box">
-      <b>演示提示：</b>手机号任意有效号码，密码填 <b>123456</b> 登录成功；填其他密码会返回 <b>40101</b>，用来对比错误提示的差异。
-      短信模式任意 6 位数字即可通过。
-    </div>
-  </div>
-  `;
+  </div>`;
 }
 
 /* ---------- 视图：首页 ---------- */
@@ -763,7 +885,7 @@ function viewMe(){
   <div class="card fade">
     <div class="kv"><span class="k">服务器</span><span class="v" style="font-size:12.5px;max-width:60%;text-align:right;word-break:break-all">${esc(S.server)}</span></div>
     <div class="kv"><span class="k">会话状态</span><span class="v ${S.session ? "ok" : "warn"}">${S.session ? "已握手 · " + S.session.rtt + "ms" : "未握手"}</span></div>
-    <div class="kv"><span class="k">模式</span><span class="v">${S.demo ? "模拟服务器" : "真实后端"}</span></div>
+    <div class="kv"><span class="k">模式</span><span class="v">${S.mode === "local" ? "本机（离线）" : S.mode === "demo" ? "模拟" : "自建后端"}</span></div>
     <div class="kv"><span class="k">客户端</span><span class="v" style="font-size:12.5px">2.0.0 (1) · iOS</span></div>
     <div class="sep"></div>
     <button class="btn ghost" data-act="reconnect">重新握手</button>
@@ -805,7 +927,7 @@ function render(){
   // 顶部
   const hdr = $("#hdr");
   if(isLogin){
-    hdr.innerHTML = `<div class="h-left"><span class="h-title">登录</span><span class="h-sub"><span class="dot ${S.session ? "" : "off"}"></span><span>${S.session ? "服务器已握手" : "未连接服务器"}</span></span></div>
+    hdr.innerHTML = `<div class="h-left"><span class="h-title">登录</span><span class="h-sub"><span class="dot ${S.session ? "" : "off"}"></span><span>${S.mode === "local" ? "本机模式 · 离线" : S.mode === "demo" ? "模拟模式" : (S.session ? "服务器已握手" : "未连接服务器")}</span></span></div>
       <div class="icon-btn" data-act="help">?</div>`;
   }else if(r === "#/home"){
     hdr.innerHTML = `<div class="h-left"><span class="h-title">${esc(S.car.model)}</span><span class="h-sub"><span class="dot"></span><span>${esc(S.car.plate)} · 在线</span></span></div>
@@ -841,7 +963,8 @@ function render(){
   if(S.errShow && S.errCode){
     const e = ERR[S.errCode] || {m: "未知错误", f: "查看诊断日志定位。"};
     const mc = $("#errmsg"), fx = $("#errfix");
-    if(mc) mc.textContent = e.m;
+    if(mc) mc.textContent = (S.serverMsg && S.serverMsg !== e.m) ? (e.m + "（服务端：" + S.serverMsg + "）") : e.m;
+    S.serverMsg = "";
     if(fx) fx.textContent = e.f;
   }
 }
@@ -864,10 +987,76 @@ document.addEventListener("click", async ev => {
 
   if(act === "tab"){ S.tab = el.dataset.tab; render(); return; }
 
-  if(act === "toggle-demo"){
-    S.demo = !S.demo; S.session = null; S.chain = {cfg:"idle", hs:"idle", login:"idle"};
-    saveLS(); render();
-    toast(S.demo ? "已切换到模拟服务器" : "已切换到真实后端，请填写可达地址");
+  if(act === "mode"){
+    S.mode = el.dataset.mode; S.demo = S.mode !== "server";
+    S.session = null; S.chain = {cfg:"idle", hs:"idle", login:"idle"};
+    saveLS(); setErr(null);
+    if(S.mode === "demo") doHandshake();
+    if(S.mode === "server" && !isPlaceholder(S.server)) doHandshake();
+    toast(S.mode === "local" ? "本机模式：离线账号，不需要联网" : S.mode === "demo" ? "模拟模式：一键进界面看效果" : "服务器模式：需要填你自己的后端地址");
+    return;
+  }
+
+  if(act === "demo-in"){
+    S.auth = {phone:"13800138000", name:"访客", token:"demo", at:Date.now()};
+    S.demo = true; S.session = {rtt:0}; S.chain = {cfg:"done", hs:"done", login:"done"};
+    S.errShow = false; saveLS();
+    location.hash = "#/home"; render();
+    toast("已进入演示界面", "ok");
+    return;
+  }
+
+  if(act === "create-local"){
+    const phone = ($("#phone") || {}).value.trim();
+    const pwd = ($("#password") || {}).value;
+    const pwd2 = ($("#password2") || {}).value;
+    S.form = {phone, password: pwd, password2: pwd2};
+    if(!phone || !pwd || !pwd2){ setErr("LOCAL_EMPTY"); return; }
+    if(!/^1\d{10}$/.test(phone)){ setErr("BAD_PHONE"); return; }
+    if(pwd.length < 6){ setErr("LOCAL_SHORT"); return; }
+    if(pwd !== pwd2){ setErr("LOCAL_MISMATCH"); return; }
+    S.busy = true; setErr(null);
+    const salt = rid().slice(0, 16);
+    const hash = await localHash(pwd, salt);
+    S.busy = false;
+    const acc = {phone, salt, hash, name: "车主 · " + phone.slice(-4), at: Date.now()};
+    try{ LS.set("molo.local", JSON.stringify(acc)); }catch(e){}
+    S.auth = {phone, name: acc.name, token: "local", at: Date.now()};
+    S.form = {phone: ""}; S.errShow = false;
+    saveLS();
+    location.hash = "#/home"; render();
+    toast("本机账号已创建，以后用这个密码进入", "ok");
+    return;
+  }
+
+  if(act === "local-login"){
+    const L = localAccount();
+    const pwd = ($("#password") || {}).value;
+    S.form = {password: pwd};
+    if(!L){ S.form = {}; setErr("LOCAL_EMPTY"); return; }
+    if(!pwd){ setErr("LOCAL_EMPTY"); return; }
+    S.busy = true; setErr(null);
+    const h = await localHash(pwd, L.salt);
+    S.busy = false;
+    if(h !== L.hash){
+      setErr("LOCAL_WRONG"); toast("密码不对", "err");
+      return;
+    }
+    S.auth = {phone: L.phone, name: L.name, token: "local", at: Date.now()};
+    S.form = {}; S.errShow = false;
+    saveLS();
+    location.hash = "#/home"; render();
+    toast("已进入", "ok");
+    return;
+  }
+
+  if(act === "reset-local"){
+    if(!confirm("清掉本机账号（手机号和密码），重新设置？")) return;
+    try{ LS.set("molo.local", ""); }catch(e){}
+    try{ localStorage.removeItem("molo.local"); }catch(e){}
+    S.form = {}; S.auth = null; setErr(null);
+    render();
+    toast("已清除，重新创建即可");
     return;
   }
 
@@ -910,10 +1099,10 @@ document.addEventListener("click", async ev => {
   }
 
   if(act === "use-demo"){
-    S.demo = true; S.session = null; S.chain = {cfg:"done", hs:"idle", login:"idle"};
+    S.mode = "local"; S.demo = false; S.session = null;
+    S.chain = {cfg:"idle", hs:"idle", login:"idle"};
     saveLS(); setErr(null);
-    await doHandshake();
-    toast("已切换到模拟服务器，可以直接登录了", "ok");
+    toast("已切到本机模式，不需要服务器", "ok");
     return;
   }
 
@@ -977,7 +1166,7 @@ document.addEventListener("click", async ev => {
       toast("已打开分享面板", "ok");
       return;
     }
-    const txt = ["MOLO 车控 2.0 诊断日志", "生成时间：" + new Date().toLocaleString(), "服务器：" + S.server, "模式：" + (S.demo ? "模拟" : "真实"), ""]
+    const txt = ["MOLO 车控 2.0 诊断日志", "生成时间：" + new Date().toLocaleString(), "服务器：" + S.server, "模式：" + (S.mode === "local" ? "本机" : S.mode === "demo" ? "模拟" : "后端"), ""]
       .concat(S.logs.map(l => `[${l.t}] ${l.status || "ERR"} ${l.ms}ms ${l.id} ${l.api} ${l.note}`)).join("\n");
     const blob = new Blob([txt], {type: "text/plain;charset=utf-8"});
     const a = document.createElement("a");
@@ -1056,8 +1245,8 @@ S.form = {};
 if(S.auth && !location.hash) location.hash = "#/home";
 route();
 // 模拟模式下进入登录页就自动完成握手，避免“看起来一直未连接”
-if(S.demo && !S.session){
-  setTimeout(() => { if(!S.session && S.demo) doHandshake(); }, 300);
+if(S.mode === "server" && !S.session && !isPlaceholder(S.server)){
+  setTimeout(() => { if(!S.session) doHandshake(); }, 300);
 }
 </script>
 </body>
