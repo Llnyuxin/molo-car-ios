@@ -333,6 +333,8 @@ const ERR = {
   NET_REFUSED:   {m:"服务器拒绝连接", f:"目标端口未监听或服务未启动，先确认后端进程在跑。"},
   NET_TLS:       {m:"HTTPS 证书校验失败", f:"证书域名不匹配或自签名证书，换正式证书或把该域名加入信任。"},
   NET_OFFLINE:   {m:"当前设备无网络", f:"打开 Wi-Fi / 蜂窝网络后重试。"},
+  OAUTH_NOT_CONFIGURED: {m:"后端还没配吉利凭据", f:"在服务端设置 GEELY_CLIENT_ID / GEELY_CLIENT_SECRET / GEELY_AUTH_URL / GEELY_TOKEN_URL / GEELY_REDIRECT_URI 后重启。"},
+  OAUTH_FAILED:  {m:"授权没完成", f:"吉利账号侧返回错误，或回调地址与平台登记的不一致。"},
   LOCAL_EMPTY:   {m:"还有没填的", f:"手机号和两次密码都要填。"},
   LOCAL_SHORT:   {m:"密码太短", f:"本机密码至少 6 位。"},
   LOCAL_MISMATCH:{m:"两次密码不一致", f:"重新确认一下两次输入。"},
@@ -384,7 +386,8 @@ const S = {
     windows: "全部关闭", sunroof: "已关闭", serviceIn: 3200,
     seatHeat: 0
   },
-  mode: LS.get("molo.mode") || "local",   // local | demo | server
+  mode: LS.get("molo.mode") || "local",
+  oauthPending: false,   // local | demo | server
   logs: JSON.parse(LS.get("molo.logs") || "[]"),
   chain: { cfg: "idle", hs: "idle", login: "idle" },
   busy: false
@@ -600,13 +603,14 @@ function viewLogin(){
     <button class="${mode === "local" ? "on" : ""}" data-act="mode" data-mode="local">本机</button>
     <button class="${mode === "demo" ? "on" : ""}" data-act="mode" data-mode="demo">模拟</button>
     <button class="${mode === "server" ? "on" : ""}" data-act="mode" data-mode="server">服务器</button>
+    <button class="${mode === "geely" ? "on" : ""}" data-act="mode" data-mode="geely">吉利账号</button>
   </div>`;
 
   const head = `
   <div class="brand fade">
     <div class="logo">M</div>
     <div class="name">MOLO 车控</div>
-    <div class="ver">重建版 2.1.0 · build 4</div>
+    <div class="ver">重建版 2.2.0 · build 5</div>
   </div>`;
 
   /* ---------- 本机模式：离线账号，密码真实校验 ---------- */
@@ -685,6 +689,46 @@ function viewLogin(){
       </div>
       <div class="muted" style="margin:6px 0 16px">不校验密码，直接进界面看效果。车况是模拟数据。</div>
       <button class="btn" data-act="demo-in">一键进入</button>
+    </div>`;
+  }
+
+
+  /* ---------- 吉利官方账号：OAuth 授权码 + PKCE ---------- */
+  if(mode === "geely"){
+    const pending = S.oauthPending;
+    return `${head}${seg}
+    <div class="card glow fade">
+      <div class="row" style="margin-bottom:6px">
+        <span style="font-size:15.5px;font-weight:600">吉利账号授权</span>
+        <span class="pill s2">官方 OAuth</span>
+      </div>
+      <div class="muted" style="margin:6px 0 16px">跳转到吉利自己的授权页登录，App 只接收授权结果，不接触你的密码。授权码在你自己的后端换 token，密钥不出服务端。</div>
+
+      <div class="field">
+        <label class="fl">后端地址（负责换 token）</label>
+        <input id="server" value="${esc(S.server)}" placeholder="http://你的后端:8787" />
+      </div>
+
+      ${pending ? `
+      <div class="hint-box" style="border-color:rgba(47,227,196,.35);background:rgba(47,227,196,.08);color:#b9f5e8">
+        <b>等待授权结果…</b> 在吉利授权页完成登录后会回到这里，页面会自动检查结果。
+      </div>` : ""}
+
+      <div class="err-box ${S.errShow ? "show" : ""}" id="errbox">
+        <span class="ecode" id="errcode">${esc(S.errCode || "")}</span>
+        <div class="emsg" id="errmsg"></div>
+        <div class="efix" id="errfix"></div>
+        <button class="btn sm ghost" style="margin-top:10px;width:100%" data-act="use-demo">改用本机模式</button>
+      </div>
+
+      <button class="btn" style="margin-top:16px" data-act="oauth-start" ${S.busy ? "disabled" : ""}>
+        ${S.busy ? '<span class="loading"></span>' : (pending ? "重新发起授权" : "用吉利账号登录")}
+      </button>
+
+      <div class="hint-box">
+        这条链路需要吉利开放平台给你 <b>clientId / clientSecret / 授权地址 / token 地址</b>，填进后端的
+        <code>GEELY_CLIENT_ID</code> 等环境变量。没配之前点按钮会直接提示“未配置”，不会假装登录成功。
+      </div>
     </div>`;
   }
 
@@ -885,7 +929,7 @@ function viewMe(){
   <div class="card fade">
     <div class="kv"><span class="k">服务器</span><span class="v" style="font-size:12.5px;max-width:60%;text-align:right;word-break:break-all">${esc(S.server)}</span></div>
     <div class="kv"><span class="k">会话状态</span><span class="v ${S.session ? "ok" : "warn"}">${S.session ? "已握手 · " + S.session.rtt + "ms" : "未握手"}</span></div>
-    <div class="kv"><span class="k">模式</span><span class="v">${S.mode === "local" ? "本机（离线）" : S.mode === "demo" ? "模拟" : "自建后端"}</span></div>
+    <div class="kv"><span class="k">模式</span><span class="v">${S.mode === "local" ? "本机（离线）" : S.mode === "demo" ? "模拟" : S.mode === "geely" ? "吉利账号授权" : "自建后端"}</span></div>
     <div class="kv"><span class="k">客户端</span><span class="v" style="font-size:12.5px">2.0.0 (1) · iOS</span></div>
     <div class="sep"></div>
     <button class="btn ghost" data-act="reconnect">重新握手</button>
@@ -927,7 +971,7 @@ function render(){
   // 顶部
   const hdr = $("#hdr");
   if(isLogin){
-    hdr.innerHTML = `<div class="h-left"><span class="h-title">登录</span><span class="h-sub"><span class="dot ${S.session ? "" : "off"}"></span><span>${S.mode === "local" ? "本机模式 · 离线" : S.mode === "demo" ? "模拟模式" : (S.session ? "服务器已握手" : "未连接服务器")}</span></span></div>
+    hdr.innerHTML = `<div class="h-left"><span class="h-title">登录</span><span class="h-sub"><span class="dot ${S.session ? "" : "off"}"></span><span>${S.mode === "local" ? "本机模式 · 离线" : S.mode === "demo" ? "模拟模式" : S.mode === "geely" ? (S.oauthPending ? "等待吉利授权…" : "吉利账号授权") : (S.session ? "服务器已握手" : "未连接服务器")}</span></span></div>
       <div class="icon-btn" data-act="help">?</div>`;
   }else if(r === "#/home"){
     hdr.innerHTML = `<div class="h-left"><span class="h-title">${esc(S.car.model)}</span><span class="h-sub"><span class="dot"></span><span>${esc(S.car.plate)} · 在线</span></span></div>
@@ -967,6 +1011,38 @@ function render(){
     S.serverMsg = "";
     if(fx) fx.textContent = e.f;
   }
+}
+
+
+/* ---------- 授权回跳后恢复：轮询结果 ---------- */
+async function resumeOAuth(){
+  let o = null;
+  try{ o = JSON.parse(LS.get("molo.oauth") || "null"); }catch(e){}
+  if(!o || !o.state || Date.now() - o.at > 5 * 60 * 1000) return;
+  if(o.server) S.server = o.server;
+  S.oauthPending = true; render();
+  const finish = res => {
+    try{ LS.set("molo.oauth", ""); }catch(e){}
+    S.oauthPending = false;
+    S.auth = { phone: res.phone, name: res.name || ("车主 · " + String(res.phone).slice(-4)), token: res.token, at: Date.now() };
+    S.errShow = false; saveLS();
+    location.hash = "#/home"; render();
+    toast("吉利账号授权成功", "ok");
+  };
+  for(let i = 0; i < 20; i++){
+    const r = await apiFetch("/v1/oauth/poll?state=" + encodeURIComponent(o.state), {}, 8000);
+    if(r.ok && r.data){
+      if(r.data.status === "done") return finish(r.data);
+      if(r.data.status === "error"){
+        S.oauthPending = false;
+        try{ LS.set("molo.oauth", ""); }catch(e){}
+        setErr("OAUTH_FAILED"); toast("授权失败：" + (r.data.error || ""), "err");
+        return;
+      }
+    }
+    await sleep(1500);
+  }
+  S.oauthPending = false; render();
 }
 
 /* ---------- 交互 ---------- */
@@ -1150,6 +1226,29 @@ document.addEventListener("click", async ev => {
     return;
   }
 
+
+  if(act === "oauth-start"){
+    const inp = $("#server");
+    if(inp) S.server = inp.value.trim() || S.server;
+    saveLS();
+    if(!S.server || isPlaceholder(S.server)){ setErr("NO_SERVER"); return; }
+    S.busy = true; setErr(null);
+    const r = await apiFetch("/v1/oauth/start", {}, 8000);
+    S.busy = false;
+    if(!r.ok){
+      const c = (r.data && r.data.code === 50101) ? "OAUTH_NOT_CONFIGURED" : (r.errCode || "SERVER_ERROR");
+      setErr(c); toast("发起授权失败：" + ((ERR[c] || {}).m || "服务端错误"), "err");
+      return;
+    }
+    const { authUrl, state } = r.data || {};
+    if(!authUrl || !state){ setErr("OAUTH_FAILED"); return; }
+    try{ LS.set("molo.oauth", JSON.stringify({ state, at: Date.now(), server: S.server })); }catch(e){}
+    S.oauthPending = true; render();
+    toast("正在跳转吉利授权页…");
+    setTimeout(() => { location.href = authUrl; }, 350);
+    return;
+  }
+
   if(act === "logout"){
     S.auth = null; S.session = null; S.chain = {cfg:"idle",hs:"idle",login:"idle"};
     saveLS(); location.hash = "#/login"; render();
@@ -1245,6 +1344,7 @@ S.form = {};
 if(S.auth && !location.hash) location.hash = "#/home";
 route();
 // 模拟模式下进入登录页就自动完成握手，避免“看起来一直未连接”
+if((function(){ try{ return !!LS.get("molo.oauth"); }catch(e){ return false; } })()){ setTimeout(resumeOAuth, 200); }
 if(S.mode === "server" && !S.session && !isPlaceholder(S.server)){
   setTimeout(() => { if(!S.session) doHandshake(); }, 300);
 }
