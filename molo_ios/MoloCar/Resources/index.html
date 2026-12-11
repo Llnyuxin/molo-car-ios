@@ -329,7 +329,7 @@ const ERR = {
   NET_TLS:       {m:"HTTPS 证书校验失败", f:"证书域名不匹配或自签名证书，换正式证书或把该域名加入信任。"},
   NET_OFFLINE:   {m:"当前设备无网络", f:"打开 Wi-Fi / 蜂窝网络后重试。"},
   CFG_MISSING:   {m:"服务端配置缺失", f:"后端返回的握手参数为空，检查 x-enc-session 下发逻辑。"},
-  HANDSHAKE_FAIL:{m:"加密握手失败", f:"会话未建立，后续登录请求会被服务端直接 401。重试或检查服务端密钥。"},
+  HANDSHAKE_FAIL:{m:"加密握手失败", f:"服务端没有返回会话 ID：可能是地址写错、后端没启动、或返回格式不对。可以先点下面的按钮用模拟服务器把界面跑起来。"},
   CLOCK_SKEW:    {m:"设备时间偏差过大", f:"x-enc-ts 超出服务端允许窗口，请开启系统「自动设置时间」后重试。"},
   BAD_PARAM:     {m:"提交的参数不完整", f:"手机号或密码为空，补齐后再提交。"},
   BAD_PASSWORD:  {m:"账号或密码错误", f:"还剩 3 次尝试机会；也可以用短信验证码登录。"},
@@ -342,13 +342,29 @@ const ERR = {
   BACKEND_DOWN:  {m:"后端未部署 / 已下线", f:"这种情况客户端无法自救：任何登录方式都会失败，需要自建后端或改用官方 App。"}
 };
 
+/* ---------- 存储层：WKWebView 的 file:// 场景下 localStorage 可能直接抛异常，
+   这里做一层兜底，拿不到就退化成内存存储，保证页面不会白屏 ---------- */
+const LS = (() => {
+  let mem = {}, ok = false;
+  try {
+    localStorage.setItem("__probe__", "1");
+    localStorage.removeItem("__probe__");
+    ok = true;
+  } catch (e) { ok = false; }
+  return {
+    get(k) { try { return ok ? localStorage.getItem(k) : (k in mem ? mem[k] : null); } catch (e) { return mem[k] ?? null; } },
+    set(k, v) { try { ok ? localStorage.setItem(k, v) : (mem[k] = v); } catch (e) { mem[k] = v; } },
+    clear() { try { ok ? localStorage.clear() : (mem = {}); } catch (e) { mem = {}; } }
+  };
+})();
+
 /* ---------- 全局状态 ---------- */
 const S = {
   route: "",
-  server: localStorage.getItem("molo.server") || "https://api.molo.local",
-  demo: localStorage.getItem("molo.demo") !== "0",
+  server: LS.get("molo.server") || "https://api.molo.local",
+  demo: LS.get("molo.demo") !== "0",
   session: null,             // {sid, ts, rtt}
-  auth: JSON.parse(localStorage.getItem("molo.auth") || "null"),
+  auth: JSON.parse(LS.get("molo.auth") || "null"),
   car: {
     model: "星越L 2.0T 长风版", plate: "渝A·8X9K2",
     locked: true, engine: false, trunk: false,
@@ -358,7 +374,7 @@ const S = {
     windows: "全部关闭", sunroof: "已关闭", serviceIn: 3200,
     seatHeat: 0
   },
-  logs: JSON.parse(localStorage.getItem("molo.logs") || "[]"),
+  logs: JSON.parse(LS.get("molo.logs") || "[]"),
   chain: { cfg: "idle", hs: "idle", login: "idle" },
   busy: false
 };
@@ -371,10 +387,10 @@ const hhmm = d => `${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function saveLS(){
-  localStorage.setItem("molo.logs", JSON.stringify(S.logs.slice(0, 40)));
-  localStorage.setItem("molo.server", S.server);
-  localStorage.setItem("molo.demo", S.demo ? "1" : "0");
-  localStorage.setItem("molo.auth", JSON.stringify(S.auth));
+  LS.set("molo.logs", JSON.stringify(S.logs.slice(0, 40)));
+  LS.set("molo.server", S.server);
+  LS.set("molo.demo", S.demo ? "1" : "0");
+  LS.set("molo.auth", JSON.stringify(S.auth));
 }
 
 function logReq(api, ms, status, note){
@@ -403,8 +419,8 @@ async function apiFetch(path, body, timeoutMs){
       headers: {
         "Content-Type": "application/json",
         "x-client-pkg": "com.molo.carcontrol",
-        "x-device-sn": "demo-device-" + (localStorage.getItem("molo.dsn") || (() => {
-            const d = rid(); localStorage.setItem("molo.dsn", d); return d;
+        "x-device-sn": "demo-device-" + (LS.get("molo.dsn") || (() => {
+            const d = rid(); LS.set("molo.dsn", d); return d;
           })()),
         "x-enc-session": S.session ? S.session.sid : "",
         "x-enc-ts": String(Date.now()),
@@ -590,6 +606,7 @@ function viewLogin(){
       <span class="ecode" id="errcode">${esc(S.errCode || "")}</span>
       <div class="emsg" id="errmsg"></div>
       <div class="efix" id="errfix"></div>
+      <button class="btn sm ghost" style="margin-top:10px;width:100%" data-act="use-demo">改用模拟服务器</button>
     </div>
 
     <button class="btn" id="loginBtn" style="margin-top:16px" data-act="login" ${S.busy ? "disabled" : ""}>
@@ -849,7 +866,12 @@ document.addEventListener("click", async ev => {
     if(inp) S.server = inp.value.trim() || S.server;
     saveLS();
     if(S.demo){ S.chain.cfg = "done"; S.chain.hs = "idle"; await doHandshake(); toast("模拟服务器握手成功", "ok"); }
-    else { S.chain.cfg = "done"; const r = await doHandshake(); r.ok ? toast("握手成功 · " + S.session.rtt + "ms", "ok") : toast("握手失败：" + ((ERR[r.code] || {}).m || "未知错误"), "err"); }
+    else {
+      S.chain.cfg = "done";
+      const r = await doHandshake();
+      if (r.ok) { setErr(null); toast("握手成功 · " + S.session.rtt + "ms", "ok"); }
+      else { setErr(r.code || "HANDSHAKE_FAIL"); toast("握手失败：" + ((ERR[r.code] || {}).m || "未知错误"), "err"); }
+    }
     render();
     return;
   }
@@ -869,6 +891,14 @@ document.addEventListener("click", async ev => {
     const r = await doLogin(payload);
     S.busy = false;
     if(!r.ok) setErr(r.code); else { S.errShow = false; render(); }
+    return;
+  }
+
+  if(act === "use-demo"){
+    S.demo = true; S.session = null; S.chain = {cfg:"done", hs:"idle", login:"idle"};
+    saveLS(); setErr(null);
+    await doHandshake();
+    toast("已切换到模拟服务器，可以直接登录了", "ok");
     return;
   }
 
@@ -1005,6 +1035,10 @@ S.capCode = "7K3M";
 S.form = {};
 if(S.auth && !location.hash) location.hash = "#/home";
 route();
+// 模拟模式下进入登录页就自动完成握手，避免“看起来一直未连接”
+if(S.demo && !S.session){
+  setTimeout(() => { if(!S.session && S.demo) doHandshake(); }, 300);
+}
 </script>
 </body>
 </html>
